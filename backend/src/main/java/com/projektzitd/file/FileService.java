@@ -29,14 +29,18 @@ public class FileService {
 
     @Transactional
     public FileEntity upload(String ownerUsername, MultipartFile multipartFile) throws IOException {
+        if (multipartFile == null) {
+            throw new IllegalArgumentException("Brak pliku do wgrania");
+        }
         User owner = getUser(ownerUsername);
+        String cleanName = sanitizeName(multipartFile.getOriginalFilename());
 
         // Store with random UUID name to prevent path traversal / filename collisions
-        String storageName = UUID.randomUUID() + "_" + sanitize(multipartFile.getOriginalFilename());
+        String storageName = UUID.randomUUID() + "_" + cleanName;
         Path dest = Paths.get(uploadDir).resolve(storageName).toAbsolutePath().normalize();
 
         // Ensure destination is inside upload directory (path traversal guard)
-        if (!dest.startsWith(Paths.get(uploadDir).toAbsolutePath())) {
+        if (!dest.startsWith(Paths.get(uploadDir).toAbsolutePath().normalize())) {
             throw new SecurityException("Invalid file path");
         }
 
@@ -45,7 +49,7 @@ public class FileService {
 
         FileEntity entity = new FileEntity();
         entity.setOwner(owner);
-        entity.setOriginalName(multipartFile.getOriginalFilename());
+        entity.setOriginalName(cleanName);
         entity.setStoragePath(storageName);
         return fileRepository.save(entity);
     }
@@ -57,7 +61,9 @@ public class FileService {
         if (isAdmin(user)) {
             return fileRepository.findAll(); // Admin widzi wszystkie pliki
         }
-        return fileRepository.findAccessibleByUser(user, username);
+        return fileRepository.findAccessibleByUser(user, username).stream()
+                .filter(f -> f.getOwner().getUsername().equals(username) || isSharedWith(f, username))
+                .toList();
     }
 
     public List<FileEntity> listAll() {
@@ -66,7 +72,9 @@ public class FileService {
 
     /** Pliki, których właścicielem jest dany użytkownik (panel admina). */
     public List<FileEntity> listOwnedBy(String username) {
-        return fileRepository.findByOwner(getUser(username));
+        User user = userRepository.findByUsername(username)
+                .orElseThrow(() -> new IllegalArgumentException("Nie znaleziono użytkownika: " + username));
+        return fileRepository.findByOwner(user);
     }
 
     // ── Download ──────────────────────────────────────────────────────────────
@@ -83,7 +91,11 @@ public class FileService {
             throw new org.springframework.security.access.AccessDeniedException("Access denied");
         }
 
-        return Paths.get(uploadDir).resolve(file.getStoragePath()).toAbsolutePath().normalize();
+        Path path = Paths.get(uploadDir).resolve(file.getStoragePath()).toAbsolutePath().normalize();
+        if (!Files.exists(path) || !Files.isRegularFile(path)) {
+            throw new IllegalArgumentException("Plik nie istnieje na serwerze");
+        }
+        return path;
     }
 
     public FileEntity getMeta(Long fileId) {
@@ -102,13 +114,23 @@ public class FileService {
             throw new org.springframework.security.access.AccessDeniedException("Only the owner can share a file");
         }
 
-        // Ensure target user exists
-        getUser(targetUsername);
+        if (targetUsername == null || targetUsername.isBlank()) {
+            throw new IllegalArgumentException("Nazwa użytkownika docelowego jest wymagana");
+        }
+        String target = targetUsername.trim();
+        if (ownerUsername.equals(target)) {
+            throw new IllegalArgumentException("Nie można udostępnić pliku samemu sobie");
+        }
 
-        if (!isSharedWith(file, targetUsername)) {
-            String updated = file.getSharedWith().isBlank()
-                    ? targetUsername
-                    : file.getSharedWith() + "," + targetUsername;
+        // Ensure target user exists
+        userRepository.findByUsername(target)
+                .orElseThrow(() -> new IllegalArgumentException("Użytkownik docelowy nie istnieje"));
+
+        if (!isSharedWith(file, target)) {
+            String current = file.getSharedWith() == null ? "" : file.getSharedWith();
+            String updated = current.isBlank()
+                    ? target
+                    : current + "," + target;
             file.setSharedWith(updated);
             fileRepository.save(file);
         }
@@ -143,13 +165,20 @@ public class FileService {
             throw new org.springframework.security.access.AccessDeniedException("Brak uprawnień do zmiany nazwy pliku");
         }
 
-        file.setOriginalName(newName);
+        if (newName == null || newName.contains("/") || newName.contains("\\")) {
+            throw new IllegalArgumentException("Nazwa pliku nie może zawierać ukośników");
+        }
+        String cleanName = sanitizeName(newName);
+        file.setOriginalName(cleanName);
         fileRepository.save(file);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     private boolean isSharedWith(FileEntity file, String username) {
+        if (file.getSharedWith() == null || file.getSharedWith().isBlank()) {
+            return false;
+        }
         return Arrays.asList(file.getSharedWith().split(",")).contains(username);
     }
 
@@ -158,10 +187,21 @@ public class FileService {
                 .orElseThrow(() -> new UsernameNotFoundException("User not found: " + username));
     }
 
-    /** Strip path separators from filename to prevent path traversal. */
-    private String sanitize(String filename) {
-        if (filename == null) return "upload";
-        return filename.replaceAll("[/\\\\:*?\"<>|]", "_");
+    /** Strip directory paths and unsafe characters, then enforce 1..255 length. */
+    private String sanitizeName(String rawName) {
+        if (rawName == null) {
+            throw new IllegalArgumentException("Nazwa pliku nie może być pusta");
+        }
+        int slash = Math.max(rawName.lastIndexOf('/'), rawName.lastIndexOf('\\'));
+        String base = slash >= 0 ? rawName.substring(slash + 1) : rawName;
+        String clean = base.replaceAll("[/\\\\:*?\"<>|\\r\\n\\x00]", "_").trim();
+        if (clean.isEmpty() || clean.equals(".") || clean.equals("..")) {
+            throw new IllegalArgumentException("Nieprawidłowa nazwa pliku");
+        }
+        if (clean.length() > 255) {
+            throw new IllegalArgumentException("Nazwa pliku może mieć maksymalnie 255 znaków");
+        }
+        return clean;
     }
 
     private boolean isAdmin(User user) {

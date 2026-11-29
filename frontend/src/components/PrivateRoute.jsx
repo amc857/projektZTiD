@@ -9,7 +9,10 @@ export default function PrivateRoute({ children }) {
   useEffect(() => {
     api.get('/auth/me')
       .then(() => setStatus('ok'))
-      .catch(() => setStatus('unauth'))
+      .catch(() => {
+        localStorage.removeItem('token')
+        setStatus('unauth')
+      })
   }, [])
 
   if (status === 'loading') return <p>Loading…</p>

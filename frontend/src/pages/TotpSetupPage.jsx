@@ -13,7 +13,9 @@ export default function TotpSetupPage() {
   const [totpStatus, setTotpStatus] = useState(null)
 
   useEffect(() => {
-    api.get('/totp/status').then(r => setTotpStatus(r.data))
+    api.get('/totp/status')
+      .then(r => setTotpStatus(r.data))
+      .catch(() => setError('Nie udało się pobrać statusu 2FA'))
   }, [])
 
   async function handleSetup() {
@@ -32,9 +34,12 @@ export default function TotpSetupPage() {
     try {
       await api.post('/totp/enable', { code })
       setSuccess(true)
+      setCode('')
       setTotpStatus({ totpEnabled: true })
-    } catch {
-      setError('Nieprawidłowy kod — spróbuj ponownie')
+    } catch (err) {
+      setError(err.response?.status === 429
+        ? 'Zbyt wiele nieudanych prób. Spróbuj ponownie za kilka minut.'
+        : 'Nieprawidłowy kod — spróbuj ponownie')
     }
   }
 
@@ -47,8 +52,10 @@ export default function TotpSetupPage() {
       setData(null)
       setCode('')
       setSuccess(false)
-    } catch {
-      setError('Nieprawidłowy kod lub 2FA nie jest włączone')
+    } catch (err) {
+      setError(err.response?.status === 429
+        ? 'Zbyt wiele nieudanych prób. Spróbuj ponownie za kilka minut.'
+        : 'Nieprawidłowy kod lub 2FA nie jest włączone')
     }
   }
 
@@ -143,7 +150,7 @@ export default function TotpSetupPage() {
           </div>
         )}
 
-        {totpStatus?.totpEnabled && !success && (
+        {totpStatus?.totpEnabled && (
           <form onSubmit={handleDisable} className="mt-6 space-y-3">
             <p className="text-sm text-slate-300">
               Aby wyłączyć 2FA, podaj aktualny 6-cyfrowy kod z aplikacji:

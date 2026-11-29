@@ -11,6 +11,7 @@ import org.springframework.http.*;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
 import org.springframework.web.bind.annotation.*;
 
@@ -41,8 +42,17 @@ public class TotpController {
 
     @PostMapping("/enable")
     public ResponseEntity<String> enable(@RequestBody CodeRequest req, Principal principal) {
-        boolean ok = totpService.enable(principal.getName(), req.code());
+        String username = principal.getName();
+        if (totpService.isLocked(username)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body("Zbyt wiele nieudanych prób. Spróbuj ponownie za kilka minut.");
+        }
+        boolean ok = totpService.enable(username, req.code());
         if (!ok) {
+            if (totpService.isLocked(username)) {
+                return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                        .body("Zbyt wiele nieudanych prób. Spróbuj ponownie za kilka minut.");
+            }
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Invalid TOTP code");
         }
         return ResponseEntity.ok("TOTP enabled");
@@ -70,6 +80,10 @@ public class TotpController {
 
         boolean ok = totpService.verifyCode(pendingUser, req.code());
         if (!ok) {
+            if (totpService.isLocked(pendingUser)) {
+                return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                        .body(new AuthResponse(false, true, "Too many attempts, try again later", null));
+            }
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(new AuthResponse(false, true, "Invalid TOTP code", null));
         }
@@ -77,22 +91,31 @@ public class TotpController {
         session.removeAttribute("TOTP_PENDING");
 
         User user = userService.getByUsername(pendingUser);
+        UserDetails userDetails = userService.loadUserByUsername(pendingUser);
         Authentication auth = new UsernamePasswordAuthenticationToken(
-                pendingUser, null,
-                java.util.List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority(user.getRole())));
+                userDetails, null, userDetails.getAuthorities());
         SecurityContextHolder.getContext().setAuthentication(auth);
         session.setAttribute(
                 HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
                 SecurityContextHolder.getContext());
 
         String token = jwtPort.generateToken(pendingUser);
-        return ResponseEntity.ok(new AuthResponse(true, false, "Login successful", token));
+        return ResponseEntity.ok(new AuthResponse(true, false, "Login successful", token, user.getRole()));
     }
 
     @PostMapping("/disable")
     public ResponseEntity<String> disable(@RequestBody CodeRequest req, Principal principal) {
-        boolean ok = totpService.disable(principal.getName(), req.code());
+        String username = principal.getName();
+        if (totpService.isLocked(username)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body("Zbyt wiele nieudanych prób. Spróbuj ponownie za kilka minut.");
+        }
+        boolean ok = totpService.disable(username, req.code());
         if (!ok) {
+            if (totpService.isLocked(username)) {
+                return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                        .body("Zbyt wiele nieudanych prób. Spróbuj ponownie za kilka minut.");
+            }
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("Invalid TOTP code or TOTP not enabled");
         }
         return ResponseEntity.ok("TOTP disabled");
