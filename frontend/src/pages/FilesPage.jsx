@@ -7,6 +7,13 @@ import {
 } from 'lucide-react'
 import api from '../api/axios'
 
+function errorText(err, fallback) {
+  const data = err.response?.data
+  if (typeof data === 'string' && data.trim()) return data
+  if (data && typeof data === 'object' && data.message) return data.message
+  return fallback
+}
+
 export default function FilesPage() {
   const navigate = useNavigate()
   const [me, setMe] = useState(null) // { id, username, role, totpEnabled }
@@ -66,14 +73,16 @@ export default function FilesPage() {
     form.append('file', file)
     try {
       await api.post('/files/upload', form, { headers: { 'Content-Type': 'multipart/form-data' } })
-      e.target.value = ''
       await fetchFiles()
-    } catch {
-      setError('Wgrywanie pliku nie powiodło się')
+    } catch (err) {
+      setError(errorText(err, 'Wgrywanie pliku nie powiodło się'))
+    } finally {
+      e.target.value = ''
     }
   }
 
   async function handleDownload(id, name) {
+    setError('')
     try {
       const res = await api.get(`/files/${id}/download`, { responseType: 'blob' })
       const url = window.URL.createObjectURL(new Blob([res.data]))
@@ -84,8 +93,8 @@ export default function FilesPage() {
       link.click()
       link.remove()
       window.URL.revokeObjectURL(url)
-    } catch {
-      setError('Nie udało się pobrać pliku')
+    } catch (err) {
+      setError(errorText(err, 'Nie udało się pobrać pliku'))
     }
   }
 
@@ -119,8 +128,8 @@ export default function FilesPage() {
       setShareTarget(prev => ({ ...prev, [id]: '' }))
       setUserExists(prev => ({ ...prev, [id]: null }))
       await fetchFiles()
-    } catch {
-      setError('Udostępnienie nie powiodło się')
+    } catch (err) {
+      setError(errorText(err, 'Udostępnienie nie powiodło się'))
     }
   }
 
@@ -130,8 +139,8 @@ export default function FilesPage() {
     try {
       await api.delete(`/files/${id}`)
       await fetchFiles()
-    } catch {
-      setError('Brak uprawnień lub błąd podczas usuwania pliku')
+    } catch (err) {
+      setError(errorText(err, 'Brak uprawnień lub błąd podczas usuwania pliku'))
     }
   }
 
@@ -140,8 +149,8 @@ export default function FilesPage() {
     try {
       await api.patch(`/auth/users/${userId}/role`, { role: newRole })
       await fetchUsers()
-    } catch {
-      setError('Nie udało się zmienić roli użytkownika')
+    } catch (err) {
+      setError(errorText(err, 'Nie udało się zmienić roli użytkownika'))
     }
   }
 
@@ -157,7 +166,12 @@ export default function FilesPage() {
     <div className="min-h-screen bg-slate-950 text-slate-100">
       {/* Górny pasek nawigacji */}
       <header className="border-b border-slate-800 bg-slate-900/70 backdrop-blur sticky top-0 z-10">
-        <div className="flex items-center gap-2">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2 text-white font-semibold">
+            <ShieldCheck className="w-5 h-5 text-indigo-400" />
+            <span>ZTiD File Share</span>
+          </div>
+          <div className="flex items-center gap-2">
           {me && (
             <button
               onClick={() => navigate('/account')}
@@ -198,6 +212,7 @@ export default function FilesPage() {
           >
             <LogOut className="w-4 h-4" />
           </button>
+          </div>
         </div>
       </header>
 

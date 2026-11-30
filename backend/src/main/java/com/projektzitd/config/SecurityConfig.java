@@ -1,13 +1,17 @@
 package com.projektzitd.config;
 
 import com.projektzitd.auth.JwtAuthenticationFilter;
+import com.projektzitd.user.User;
 import com.projektzitd.user.UserService;
 import com.projektzitd.oauth.GithubOAuth2UserService;
 import com.projektzitd.oauth.GoogleOidcUserService;
 import com.projektzitd.oauth.StateBoundAuthorizationRequestRepository;
+import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
+import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -61,20 +65,31 @@ public class SecurityConfig {
                 .requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login").permitAll()
                 .requestMatchers("/h2-console/**").permitAll()
                 .requestMatchers(HttpMethod.POST, "/api/totp/verify").permitAll()
-                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                .requestMatchers("/api/admin/**", "/api/auth/admin/**", "/api/auth/users/**", "/api/files/admin/**", "/api/files/all").hasRole("ADMIN")
                 .anyRequest().authenticated()
             )
 
-            // OAuth 2.0 — "Log in with GitHub"
+            // OAuth 2.0 — "Log in with GitHub" / Google
             .oauth2Login(oauth -> oauth
                 // SameSite=Strict-safe storage of the pending request (see class docs)
                 .authorizationEndpoint(ae -> ae
                     .authorizationRequestRepository(new StateBoundAuthorizationRequestRepository()))
-                // Map GitHub identity → local User account
+                // Map OAuth identity → local User account
                 .userInfoEndpoint(ui -> ui
                     .userService(githubOAuth2UserService)    // GitHub (OAuth 2.0)
                     .oidcUserService(googleOidcUserService)) // Google (OpenID Connect)
-                .defaultSuccessUrl(frontendUrl + "/files", true)
+                .successHandler((request, response, authentication) -> {
+                    User user = userService.getByUsername(authentication.getName());
+                    if (user.isTotpEnabled()) {
+                        SecurityContextHolder.clearContext();
+                        HttpSession session = request.getSession(true);
+                        session.removeAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY);
+                        session.setAttribute("TOTP_PENDING", user.getUsername());
+                        response.sendRedirect(frontendUrl + "/login?totp=1");
+                    } else {
+                        response.sendRedirect(frontendUrl + "/files");
+                    }
+                })
                 .failureUrl(frontendUrl + "/login?error=github")
             )
 

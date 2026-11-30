@@ -70,6 +70,7 @@ export default function AccountPage() {
         localStorage.setItem('token', res.data.token)
       }
       setMe(res.data.user)
+      setUsername(res.data.user.username)
       setPassword('')
       setMsg({ type: 'ok', text: 'Dane konta zostały zaktualizowane.' })
     } catch (err) {
@@ -132,7 +133,13 @@ export default function AccountPage() {
     try {
       const res = await api.put(`/auth/admin/users/${selectedUser.id}`, editForm)
       setSelectedUser(res.data)
-      setEditForm(prev => ({ ...prev, password: '', disableTotp: false }))
+      setEditForm(prev => ({
+        ...prev,
+        username: res.data.username,
+        role: res.data.role,
+        password: '',
+        disableTotp: false,
+      }))
       setMsg({ type: 'ok', text: `Zaktualizowano użytkownika ${res.data.username}.` })
       // Odśwież listę wyników wyszukiwania (bez zamykania okna edycji)
       runSearch(query)
@@ -145,24 +152,26 @@ export default function AccountPage() {
 
   async function handleAdminRenameFile(fileId) {
     if (!renameValue.trim() || !selectedUser) return
+    setMsg({ type: '', text: '' })
     try {
       await api.patch(`/files/${fileId}/rename`, { originalName: renameValue.trim() })
       setRenamingFileId(null)
       const res = await api.get(`/files/admin/user/${selectedUser.username}`)
       setUserFiles(res.data)
-    } catch {
-      setMsg({ type: 'err', text: 'Nie udało się zmienić nazwy pliku.' })
+    } catch (err) {
+      setMsg({ type: 'err', text: errorText(err, 'Nie udało się zmienić nazwy pliku.') })
     }
   }
 
   async function handleAdminDeleteFile(fileId) {
     if (!window.confirm('Usunąć ten plik z bazy?') || !selectedUser) return
+    setMsg({ type: '', text: '' })
     try {
       await api.delete(`/files/${fileId}`)
       const res = await api.get(`/files/admin/user/${selectedUser.username}`)
       setUserFiles(res.data)
-    } catch {
-      setMsg({ type: 'err', text: 'Nie udało się usunąć pliku.' })
+    } catch (err) {
+      setMsg({ type: 'err', text: errorText(err, 'Nie udało się usunąć pliku.') })
     }
   }
 

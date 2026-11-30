@@ -14,7 +14,7 @@ export default function AuthPage({ defaultTab = 'login' }) {
 
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
-  const [totpRequired, setTotpRequired] = useState(false)
+  const [totpRequired, setTotpRequired] = useState(searchParams.get('totp') === '1')
   const [code, setCode] = useState('')
   const [error, setError] = useState(
     searchParams.get('error') === 'github' ? 'Logowanie przez GitHub/Google nie powiodło się — spróbuj ponownie.' : ''
@@ -27,12 +27,14 @@ export default function AuthPage({ defaultTab = 'login' }) {
     setError('')
     setInfo('')
     setTotpRequired(false)
+    setCode('')
   }
 
   async function handleLogin(e) {
     e.preventDefault()
     setError('')
     setInfo('')
+    localStorage.removeItem('token')
     setLoading(true)
     try {
       const res = await api.post('/auth/login', { username, password })
@@ -225,6 +227,7 @@ export default function AuthPage({ defaultTab = 'login' }) {
 
                 <a
                   href={GITHUB_LOGIN_URL}
+                  onClick={() => localStorage.removeItem('token')}
                   className="w-full py-2.5 px-4 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-sm font-medium rounded-xl flex items-center justify-center gap-2 transition"
                 >
                   <svg className="w-4 h-4 fill-current" viewBox="0 0 24 24" aria-hidden="true">
@@ -239,6 +242,7 @@ export default function AuthPage({ defaultTab = 'login' }) {
 
                 <a
                   href={GOOGLE_LOGIN_URL}
+                  onClick={() => localStorage.removeItem('token')}
                   className="w-full py-2.5 px-4 bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 text-sm font-medium rounded-xl flex items-center justify-center gap-2 transition"
                 >
                   <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
