@@ -68,6 +68,7 @@ public class TotpService {
         if (user.isTotpEnabled()) {
             throw new IllegalStateException("TOTP already enabled");
         }
+        clearUserState(username);
         user.setTotpSecret(secret);
         user.setTotpEnabled(false); // not enabled until first code verified
         userRepository.save(user);
@@ -140,7 +141,15 @@ public class TotpService {
         user.setTotpEnabled(false);
         user.setTotpSecret(null);
         userRepository.save(user);
+        clearUserState(username);
         return true;
+    }
+
+    /** Clears in-memory brute-force lockout and replay state for a user. */
+    public void clearUserState(String username) {
+        if (username == null) return;
+        failures.remove(username);
+        lastUsed.remove(username);
     }
 
     // ── Internal helpers ──────────────────────────────────────────────────────
@@ -148,27 +157,28 @@ public class TotpService {
     /**
      * Verifies a code with brute-force and replay protection:
      * 5 failures lock the user for 5 minutes; a code accepted once cannot be reused.
+     * Replaying an otherwise valid code in the same window is rejected without counting as a failed brute-force attempt.
      */
     private synchronized boolean checkThrottled(String username, String secret, String code) {
-        if (code == null || !code.matches("\\d{6}")) return false;
         if (isLocked(username)) return false;
+        if (code == null || !code.matches("\\d{6}") || !isValidCode(secret, code)) {
+            FailState f = failures.computeIfAbsent(username, k -> new FailState());
+            if (++f.count >= MAX_FAILED_ATTEMPTS) {
+                f.lockedUntil = Instant.now().plus(LOCK_DURATION);
+                f.count = 0;
+            }
+            return false;
+        }
 
         UsedCode prev = lastUsed.get(username);
-        boolean replay = prev != null && prev.code().equals(code)
-                && Instant.now().isBefore(prev.at().plus(REPLAY_WINDOW));
-
-        if (!replay && isValidCode(secret, code)) {
-            failures.remove(username);
-            lastUsed.put(username, new UsedCode(code, Instant.now()));
-            return true;
+        if (prev != null && prev.code().equals(code)
+                && Instant.now().isBefore(prev.at().plus(REPLAY_WINDOW))) {
+            return false;
         }
 
-        FailState f = failures.computeIfAbsent(username, k -> new FailState());
-        if (++f.count >= MAX_FAILED_ATTEMPTS) {
-            f.lockedUntil = Instant.now().plus(LOCK_DURATION);
-            f.count = 0;
-        }
-        return false;
+        failures.remove(username);
+        lastUsed.put(username, new UsedCode(code, Instant.now()));
+        return true;
     }
 
     private boolean isValidCode(String secret, String code) {

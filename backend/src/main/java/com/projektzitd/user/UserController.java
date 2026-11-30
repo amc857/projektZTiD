@@ -12,9 +12,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.authentication.AuthenticationManager;
-import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
@@ -41,6 +41,8 @@ public class UserController {
             @NotBlank String username,
             @NotBlank String password) {}
 
+    record AdminUpdateRequest(String username, String password, String role, Boolean disableTotp) {}
+
     public record UserDto(Long id, String username, String role, boolean totpEnabled) {
         public static UserDto from(User u) {
             return new UserDto(u.getId(), u.getUsername(), u.getRole(), u.isTotpEnabled());
@@ -59,19 +61,21 @@ public class UserController {
         try {
             userService.register(req.username(), req.password());
             return ResponseEntity.status(HttpStatus.CREATED).body("User registered");
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalStateException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(e.getMessage());
         }
     }
 
     @PostMapping("/login")
-    public ResponseEntity<AuthResponse> login(@RequestBody LoginRequest req,
+    public ResponseEntity<AuthResponse> login(@Valid @RequestBody LoginRequest req,
                                               HttpServletRequest httpRequest) {
         Authentication auth;
         try {
             auth = authenticationManager.authenticate(
                     new UsernamePasswordAuthenticationToken(req.username(), req.password()));
-        } catch (BadCredentialsException e) {
+        } catch (AuthenticationException e) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(new AuthResponse(false, false, "Bad credentials", null, null));
         }
@@ -79,18 +83,21 @@ public class UserController {
         User user = userService.getByUsername(req.username());
 
         if (user.isTotpEnabled()) {
+            SecurityContextHolder.clearContext();
             HttpSession session = httpRequest.getSession(true);
-            session.setAttribute("TOTP_PENDING", req.username());
+            session.removeAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY);
+            session.setAttribute("TOTP_PENDING", user.getUsername());
             return ResponseEntity.ok(new AuthResponse(false, true, "TOTP required", null, user.getRole()));
         }
 
         SecurityContextHolder.getContext().setAuthentication(auth);
         HttpSession session = httpRequest.getSession(true);
+        session.removeAttribute("TOTP_PENDING");
         session.setAttribute(
                 HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY,
                 SecurityContextHolder.getContext());
 
-        String token = jwtPort.generateToken(req.username());
+        String token = jwtPort.generateToken(user.getUsername());
         return ResponseEntity.ok(new AuthResponse(true, false, "Login successful", token, user.getRole()));
     }
 
@@ -203,15 +210,15 @@ public class UserController {
 
     @PutMapping("/admin/users/{id}")
     @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<?> adminUpdateUser(@PathVariable Long id, @RequestBody Map<String, Object> body,
+    public ResponseEntity<?> adminUpdateUser(@PathVariable Long id, @RequestBody AdminUpdateRequest body,
                                              Authentication auth) {
         try {
             User updated = userService.adminUpdateUser(
                     id,
-                    (String) body.get("username"),
-                    (String) body.get("password"),
-                    (String) body.get("role"),
-                    Boolean.TRUE.equals(body.get("disableTotp")),
+                    body.username(),
+                    body.password(),
+                    body.role(),
+                    Boolean.TRUE.equals(body.disableTotp()),
                     auth.getName()
             );
             return ResponseEntity.ok(UserDto.from(updated));
