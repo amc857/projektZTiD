@@ -69,15 +69,18 @@ public class SecurityConfig {
                 .anyRequest().authenticated()
             )
 
-            // OAuth 2.0 — "Log in with GitHub" / Google
+            // Login via GitHub (OAuth 2.0) and Google (OpenID Connect)
             .oauth2Login(oauth -> oauth
-                // SameSite=Strict-safe storage of the pending request (see class docs)
+                // Login start (/oauth2/authorization/*): the pending request (state) is kept
+                // in our own store bound to a nonce cookie, because the session cookie is
+                // SameSite=Strict and is not sent back from github.com / google.com
                 .authorizationEndpoint(ae -> ae
                     .authorizationRequestRepository(new StateBoundAuthorizationRequestRepository()))
-                // Map OAuth identity → local User account
+                // Provider user data → local User account
                 .userInfoEndpoint(ui -> ui
                     .userService(githubOAuth2UserService)    // GitHub (OAuth 2.0)
                     .oidcUserService(googleOidcUserService)) // Google (OpenID Connect)
+                // After success: if 2FA is enabled, ask for the TOTP code first, otherwise go to /files
                 .successHandler((request, response, authentication) -> {
                     User user = userService.getByUsername(authentication.getName());
                     if (user.isTotpEnabled()) {
@@ -90,11 +93,11 @@ public class SecurityConfig {
                         response.sendRedirect(frontendUrl + "/files");
                     }
                 })
-                .failureUrl(frontendUrl + "/login?error=github")
+                .failureUrl(frontendUrl + "/login?error=github")      // after failure (GitHub and Google)
             )
 
-            // REST API: answer 401 instead of redirecting XHR calls to GitHub
-            // (oauth2Login would otherwise make GitHub the default entry point)
+            // REST API: answer 401 instead of redirecting unauthenticated requests
+            // (oauth2Login would otherwise redirect them to the OAuth login page)
             .exceptionHandling(ex -> ex
                 .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
           
