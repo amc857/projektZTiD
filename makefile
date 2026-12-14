@@ -10,19 +10,19 @@ minteddir=_minted-$(f)
 
 xelatex : $(f).tex
 	xelatex $(minted) -synctex=1 $(f)
-	bibtex $(f)
+	-bibtex $(f)
 	xelatex $(minted) -synctex=1 $(f)
 	xelatex $(minted) -synctex=1 $(f)
 
 pdflatex : $(f).tex
 	pdflatex $(minted) -synctex=1 $(f)
-	bibtex $(f)
+	-bibtex $(f)
 	pdflatex $(minted) -synctex=1 $(f)
 	pdflatex $(minted) -synctex=1 $(f)
 
 $(f).pdf : $(f).tex
 	pdflatex $(minted) -synctex=1 $(f)
-	bibtex $(f)
+	-bibtex $(f)
 	pdflatex $(minted) -synctex=1 $(f)
 	pdflatex $(minted) -synctex=1 $(f)
 
