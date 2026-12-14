@@ -23,3 +23,24 @@ frontend/dist/
 data/
 *.mv.db
 *.trace.db
+
+# LaTeX (pliki pomocnicze kompilacji)
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.out
+*.run.xml
+*.synctex.gz
+*.toc
+*-blx.bib
+_minted-*/
+*.xdv
+*.dvi
+*.nav
+*.snm
+*.vrb
