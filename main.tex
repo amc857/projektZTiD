@@ -123,7 +123,7 @@ Aplikacja realizuje następujący zakres funkcjonalny:
   \item dwuskładnikowe uwierzytelnianie \textbf{2FA / TOTP} zgodne z RFC~6238 z generowaniem kodów QR, ochroną przed atakami brute-force i powtórnym użyciem kodu (replay),
   \item bezstanową i sesyjną autoryzację żądań REST API opartą o tokeny \textbf{JWT} oraz synchronizację z rolami w bazie danych,
   \item zarządzanie plikami (wgrywanie, pobieranie, zmiana nazwy, usuwanie oraz udostępnianie wskazanym użytkownikom),
-  \item kontrolę dostępu opartą na rolach (\textbf{RBAC}: \texttt{ROLE\_USER}, \texttt{ROLE\_ADMIN}) oraz panel administracyjny do wyszukiwania użytkowników, edycji kont, resetu 2FA i moderacji plików.
+  \item kontrolę dostępu opartą na rolach (\textbf{RBAC}: \texttt{ROLE\_USER}, \texttt{ROLE\_ADMIN}) oraz panel administracyjny do wyszukiwania użytkowników, edycji kont i moderacji plików.
 \end{itemize}
 
 \begin{table}[H]
@@ -276,19 +276,73 @@ Plik \texttt{Dockerfile} definiuje wieloetapowy build (\textit{multi-stage}): w 
 W klasie \texttt{PasswordEncoderConfig} zarejestrowano \texttt{BCryptPasswordEncoder} o domyślnym koszcie pracy równym 10. Każde hasło otrzymuje unikalną, losową sól kryptograficzną zaszytą w wynikowym skrócie. Konta zakładane automatycznie przy logowaniu przez GitHub lub Google otrzymują w \texttt{UserService} losowy ciąg \texttt{UUID.randomUUID()} zakodowany BCryptem, co uniemożliwia zalogowanie się na nie tradycyjnym formularzem hasła.
 
 \subsection{Uwierzytelnianie dwuskładnikowe TOTP (RFC 6238)}
-Moduł \texttt{TotpService} wykorzystuje bibliotekę \texttt{dev.samstevens.totp} z następującymi parametrami:
-\begin{itemize}
-  \item sekret współdzielony: 32-znakowy ciąg Base32 ($\approx 160$ bitów entropii z \texttt{SecureRandom}),
-  \item funkcja skrótu i format kodu: \texttt{HMAC-SHA1}, $6$ cyfr dziesiętnych, krok czasowy $T = 30\text{ s}$,
-  \item okno tolerancji (\textit{skew}): $\pm 1$ krok czasowy ($\pm 30\text{ s}$) kompensujący rozbieżności zegarów.
-\end{itemize}
-Zaimplementowano cztery mechanizmy utwardzające (\textit{hardening}):
+Moduł TOTP dodaje do logowania drugi składnik w postaci 6-cyfrowego kodu jednorazowego z aplikacji uwierzytelniającej na telefonie (np. Google Authenticator, Authy). Samo poznanie hasła (ani samo zalogowanie przez dostawcę zewnętrznego) nie wystarcza, aby uzyskać dostęp do konta z włączonym TOTP. Użytkownik włącza i wyłącza 2FA samodzielnie w widoku \texttt{/totp-setup}.
+
+\subsubsection{Protokół TOTP i parametry}
+Algorytm TOTP (\textit{Time-based One-Time Password}, RFC~6238) generuje jednorazowy kod na podstawie wspólnego sekretu oraz bieżącego czasu. Stanowi rozszerzenie standardu HOTP (RFC~4226), w którym licznik zdarzeń zastąpiono bieżącym krokiem czasowym. Ponieważ serwer i aplikacja mobilna przechowują ten sam sekret, każde z urządzeń wylicza kod lokalnie, a w trakcie logowania przesyłany jest wyłącznie sam 6-cyfrowy kod:
 \begin{enumerate}
-  \item \textbf{Aktywacja po potwierdzeniu:} wywołanie \texttt{/api/totp/setup} zapisuje sekret z flagą \texttt{totpEnabled = false}; aktywacja następuje dopiero po zweryfikowaniu pierwszego poprawnego kodu w \texttt{/api/totp/enable}.
-  \item \textbf{Blokada ponownego setupu:} gdy flaga \texttt{totpEnabled} ma wartość \texttt{true}, ponowne wywołanie \texttt{/api/totp/setup} zwraca HTTP \texttt{409 Conflict}.
-  \item \textbf{Ochrona brute-force:} $5$ kolejnych błędnych kodów blokuje weryfikację dla danego użytkownika na $5$ minut (HTTP \texttt{429 Too Many Requests}).
-  \item \textbf{Ochrona przed atakiem replay:} zaakceptowany kod jest zapamiętywany przez okno $90\text{ s}$ (\texttt{REPLAY\_WINDOW}) i nie może zostać użyty powtórnie. Odrzucenie kodu z powodu replay nie zwiększa licznika błędnych prób brute-force, aby uchronić uprawnionego użytkownika przed przypadkową blokadą konta.
+  \item Wyznaczenie numeru kroku czasowego: $T = \lfloor \text{czasUnix} / 30 \rfloor$.
+  \item Obliczenie skrótu kryptograficznego: $H = \text{HMAC-SHA1}(S, T)$, gdzie $S$ oznacza wspólny sekret.
+  \item Zastosowanie skracania dynamicznego (\textit{dynamic truncation}) -- wycięcie 4 bajtów z $H$ i pobranie ostatnich 6 cyfr dziesiętnych jako kodu OTP.
 \end{enumerate}
+
+Kod zmienia się co 30~s. Aby skompensować rozbieżności zegarów między telefonem a serwerem, moduł \texttt{TotpService} akceptuje kody z kroków $T-1$, $T$ oraz $T+1$ (okno tolerancji $\pm 1$ krok, łącznie ok.~90~s).
+
+\begin{table}[H]
+  \centering
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabularx}{\textwidth}{|L{4.2cm}|Y|}
+    \hline
+    \textbf{Parametr} & \textbf{Wartość w aplikacji} \\
+    \hline
+    Algorytm & \texttt{HMAC-SHA1} (domyślny w RFC~6238, obsługiwany przez wszystkie aplikacje uwierzytelniające) \\
+    \hline
+    Długość kodu & 6 cyfr dziesiętnych \\
+    \hline
+    Krok czasowy & $30\text{ s}$ \\
+    \hline
+    Tolerancja zegara (\textit{skew}) & $\pm 1$ krok ($\pm 30\text{ s}$) \\
+    \hline
+    Sekret współdzielony & 32 znaki Base32 ($\approx 160$ bitów entropii z \texttt{SecureRandom}) \\
+    \hline
+    Wystawca w aplikacji & \texttt{ZTiD-FileShare} \\
+    \hline
+    Biblioteka & \texttt{dev.samstevens.totp} 1.7.1 \\
+    \hline
+  \end{tabularx}
+  \caption{Parametry modułu TOTP w aplikacji.}
+\end{table}
+
+\subsubsection{Konfiguracja i przebieg logowania z TOTP}
+Sekret przekazywany jest do aplikacji na telefonie za pomocą kodu QR reprezentującego adres URI w formacie:
+\begin{center}
+  \footnotesize\texttt{otpauth://totp/ZTiD-FileShare:login?\allowbreak secret=...\allowbreak\&issuer=ZTiD-FileShare\allowbreak\&digits=6\allowbreak\&period=30}
+\end{center}
+
+\textbf{Konfiguracja przez użytkownika:}
+\begin{enumerate}
+  \item Zalogowany użytkownik otwiera stronę ustawień 2FA (\texttt{/totp-setup}); frontend wysyła \texttt{GET /api/totp/setup}.
+  \item Backend generuje sekret, zapisuje go przy koncie z flagą \texttt{totp\_enabled = false} i zwraca sekret oraz adres \texttt{otpauth://}.
+  \item Frontend generuje kod QR (\texttt{qrcode.react}), który użytkownik skanuje w aplikacji uwierzytelniającej (lub przepisuje klucz ręcznie).
+  \item Użytkownik wpisuje pierwszy wygenerowany kod; frontend wysyła \texttt{POST /api/totp/enable}.
+  \item Backend weryfikuje kod i dopiero po jego akceptacji ustawia \texttt{totp\_enabled = true}.
+\end{enumerate}
+Ostatni krok potwierdza, że użytkownik poprawnie zapisał sekret w aplikacji mobilnej -- bez niego pomyłka przy skanowaniu trwale zablokowałaby dostęp do konta.
+
+\textbf{Przebieg logowania z TOTP:}
+\begin{enumerate}
+  \item Użytkownik wysyła login i hasło (\texttt{POST /api/auth/login} w \texttt{UserController}) albo loguje się przez zewnętrznego dostawcę OAuth~2.0 / OIDC (\texttt{SecurityConfig}).
+  \item Po pozytywnej weryfikacji pierwszego składnika, jeśli konto ma ustawioną flagę \texttt{totpEnabled}, backend czyści kontekst uwierzytelnienia, zapisuje w sesji HTTP atrybut \texttt{TOTP\_PENDING} z nazwą użytkownika i wymaga podania kodu (\texttt{totpRequired = true} lub przekierowanie \texttt{/login?totp=1}). Na tym etapie \textbf{nie są nadawane żadne uprawnienia ani token JWT}.
+  \item Frontend wyświetla formularz na kod 6-cyfrowy i wysyła \texttt{POST /api/totp/verify}.
+  \item Backend odczytuje nazwę użytkownika wyłącznie z sesyjnego atrybutu \texttt{TOTP\_PENDING} (nigdy z ciała żądania) i sprawdza kod.
+  \item Przy poprawnym kodzie usuwa \texttt{TOTP\_PENDING}, zapisuje pełne uwierzytelnienie w sesji i wystawia token JWT (zob. podrozdział~3.3 oraz Schemat~2).
+  \item Przy błędnym kodzie zwraca HTTP \texttt{401} (lub \texttt{429} po przekroczeniu limitu prób), pozostawiając sesję w stanie oczekiwania.
+\end{enumerate}
+
+Wyłączenie 2FA przez użytkownika (\texttt{POST /api/totp/disable}) wymaga podania aktualnego kodu TOTP i usuwa sekret z bazy. W razie utraty telefonu jedynym sposobem odzyskania konta jest wymuszone wyłączenie 2FA przez administratora (\texttt{adminUpdateUser} z flagą \texttt{disableTotp}). Pełne zestawienie endpointów \texttt{/api/totp/*} zawiera tabela REST API w rozdziale~5.
+
+\subsubsection{Mechanizmy bezpieczeństwa i ograniczenia}
+Weryfikacja kodów w \texttt{TotpService} została zabezpieczona przed odgadywaniem (blokada na 5~minut po 5~błędnych próbach, HTTP \texttt{429}) oraz powtórnym użyciem zaakceptowanego kodu w oknie 90~s (\texttt{REPLAY\_WINDOW}) bez nabijania licznika błędnych prób, aby nie zablokować uprawnionego użytkownika.
 
 \begin{lstlisting}[style=javaStyle,caption={Weryfikacja kodu TOTP z ochroną przed brute-force i powtórnym użyciem (TotpService.java).}]
 private synchronized boolean checkThrottled(String username, String secret, String code) {
@@ -312,10 +366,91 @@ private synchronized boolean checkThrottled(String username, String secret, Stri
 }
 \end{lstlisting}
 
-\subsection{Tokeny JWT i synchronizacja z sesją HTTP}
-Klasa \texttt{JwtService} wystawia podpisane tokeny \texttt{HS512} zawierające pola \texttt{sub} (nazwa użytkownika), \texttt{iat} oraz \texttt{exp} (ważność 24 godziny). Aplikacja wykorzystuje w \texttt{SecurityConfig} hybrydową politykę \texttt{SessionCreationPolicy.IF\_REQUIRED}, ponieważ sesja HTTP (\texttt{JSESSIONID}) jest niezbędna zarówno dla stanu przejściowego \texttt{TOTP\_PENDING}, jak i dla sesji po logowaniu OAuth~2.0 / OIDC.
+\begin{table}[H]
+  \centering
+  \small
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabularx}{\textwidth}{|L{4.8cm}|Y|}
+    \hline
+    \textbf{Zagrożenie} & \textbf{Mechanizm ochrony} \\
+    \hline
+    Wyciek hasła & Drugi składnik: sam login i hasło nie dają dostępu do konta. \\
+    \hline
+    Podanie kodu za innego użytkownika & Identyfikator użytkownika w \texttt{/api/totp/verify} pochodzi z sesji (\texttt{TOTP\_PENDING}), nie z żądania. \\
+    \hline
+    Dostęp po samym haśle lub OAuth & Do czasu poprawnego kodu brak uwierzytelnienia w sesji oraz brak tokena JWT. \\
+    \hline
+    Zablokowanie konta przez błąd skanowania & TOTP aktywowany jest dopiero po weryfikacji pierwszego kodu (\texttt{/api/totp/enable}). \\
+    \hline
+    Wyłączenie 2FA cudzą sesją & Dezaktywacja wymaga podania aktualnego kodu TOTP (\texttt{/api/totp/disable}). \\
+    \hline
+    Przewidywalny sekret & 160 bitów entropii generowane przez \texttt{SecureRandom}. \\
+    \hline
+    Rozbieżność zegarów & Okno tolerancji $\pm 1$ krok czasowy ($\pm 30\text{ s}$). \\
+    \hline
+    Kradzież ciasteczka sesji & Flagi \texttt{HttpOnly} oraz \texttt{SameSite=Strict} dla \texttt{JSESSIONID}. \\
+    \hline
+    Zgadywanie kodu (\textit{brute-force}) & Po 5 błędnych kodach blokada użytkownika na 5 minut (HTTP \texttt{429 Too Many Requests}). \\
+    \hline
+    Ponowne użycie kodu (\textit{replay}) & Ten sam kod nie zostanie zaakceptowany powtórnie w oknie 90~s (bez nabijania licznika błędów). \\
+    \hline
+    Podmiana sekretu przez \texttt{/setup} & Endpoint odrzuca żądanie (HTTP \texttt{409 Conflict}), gdy TOTP jest już włączony. \\
+    \hline
+    Błędy własnej kryptografii & Zastosowanie sprawdzonej biblioteki \texttt{dev.samstevens.totp} bez własnej implementacji HMAC. \\
+    \hline
+  \end{tabularx}
+  \caption{Zestawienie zagrożeń i mechanizmów ochrony w module TOTP.}
+\end{table}
 
-Kluczową rolę pełni filtr \texttt{Jwt\-Authentication\-Filter}: przy każdym żądaniu z nagłówkiem \texttt{Authorization: Bearer ...} waliduje podpis i datę wygaśnięcia, a następnie każdorazowo pobiera aktualne dane i role użytkownika z bazy poprzez \texttt{userService.\-loadUserByUsername(username)}, nadpisując ewentualny wcześniejszy kontekst sesyjny. Dzięki temu zmiana roli przez administratora działa natychmiast bez oczekiwania na wygaśnięcie tokena lub sesji.
+\textbf{Znane ograniczenia modułu TOTP:}
+\begin{itemize}
+  \item Liczniki błędnych prób oraz ostatnio użyty kod są przechowywane w pamięci jednej instancji backendu (\texttt{ConcurrentHashMap}) i znikają po restarcie kontenera.
+  \item Sekret \texttt{totp\_secret} jest zapisany w bazie H2 jawnym tekstem (musi być odwracalny do obliczeń HMAC; w środowisku produkcyjnym powinien być szyfrowany kluczem spoza bazy).
+  \item Brak jednorazowych kodów zapasowych -- utrata telefonu oznacza konieczność ręcznego wyłączenia 2FA przez administratora.
+\end{itemize}
+
+\subsection{Tokeny JWT i synchronizacja z sesją HTTP}
+Moduł JWT (\textit{JSON Web Token}, RFC~7519) zapewnia podpisane kryptograficznie uwierzytelnianie żądań REST API przesyłane w nagłówku \texttt{Authorization: Bearer <token>}. Kontrakt wydzielono interfejsem \texttt{JwtPort} (implementowanym przez \texttt{JwtService} z biblioteką \texttt{io.jsonwebtoken:jjwt} 0.12.5), co oddziela kontrolery oraz filtr bezpieczeństwa od konkretnej biblioteki kryptograficznej.
+
+\subsubsection{Budowa tokenu JWT i parametry}
+Token JWT w wariancie JWS (\textit{JSON Web Signature}) składa się z trzech części kodowanych w Base64URL i rozdzielonych kropkami: nagłówka (\textit{Header}), ładunku (\textit{Payload}) zawierającego deklaracje (\textit{claims}) oraz podpisu (\textit{Signature}). W aplikacji podpis wyliczany jest symetrycznie funkcją HMAC-SHA przez \texttt{Keys.hmacShaKeyFor(...)} (dla klucza o długości co najmniej 64 bajtów jest to algorytm \texttt{HS512}).
+
+\begin{table}[H]
+  \centering
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabularx}{\textwidth}{|L{4.2cm}|Y|}
+    \hline
+    \textbf{Parametr} & \textbf{Wartość w aplikacji} \\
+    \hline
+    Standard & RFC~7519 (JWS -- podpisany token kompaktowy) \\
+    \hline
+    Algorytm podpisu & \texttt{HMAC-SHA512} (\texttt{HS512}, dobierany przez \texttt{Keys.hmacShaKeyFor} dla sekretu $\ge 64$ bajtów) \\
+    \hline
+    Klucz podpisujący & Zmienna \texttt{APP\_JWT\_SECRET} (\texttt{app.jwt.secret}), wymagana przy starcie w \texttt{docker-compose.yml} \\
+    \hline
+    Zawarte pola (\textit{claims}) & \texttt{sub} (lokalny login), \texttt{iat} (czas wystawienia), \texttt{exp} (czas wygaśnięcia) \\
+    \hline
+    Czas ważności & 24~h (\texttt{86400000}~ms) \\
+    \hline
+    Przechowywanie ról & Brak w tokenie -- role pobierane są z bazy przy każdym żądaniu \\
+    \hline
+    Przechowywanie u klienta & \texttt{localStorage} (\texttt{token}), doklejane przez interceptor w \texttt{frontend/src/api/axios.js} \\
+    \hline
+    Biblioteka & \texttt{io.jsonwebtoken} (\texttt{jjwt-api}, \texttt{jjwt-impl}, \texttt{jjwt-jackson}) 0.12.5 \\
+    \hline
+  \end{tabularx}
+  \caption{Parametry modułu JWT w aplikacji.}
+\end{table}
+
+\subsubsection{Cykl życia tokenu i model hybrydowy (JWT + sesja HTTP)}
+W \texttt{SecurityConfig} zastosowano hybrydową politykę \texttt{SessionCreationPolicy.IF\_REQUIRED}, ponieważ sesja HTTP (\texttt{JSESSIONID}) jest niezbędna zarówno dla stanu przejściowego \texttt{TOTP\_PENDING}, jak i dla sesji po logowaniu OAuth~2.0 / OIDC, natomiast pozostałe wywołania API autoryzowane są nagłówkiem \texttt{Authorization: Bearer}. Pełny cykl życia tokenu obejmuje pięć etapów:
+\begin{enumerate}
+  \item \textbf{Wystawienie tokenu:} backend generuje JWT w trzech punktach -- po poprawnym logowaniu hasłem bez 2FA (\texttt{POST /api/auth/login} w \texttt{UserController}), po weryfikacji drugiego składnika (\texttt{POST /api/totp/verify} w \texttt{TotpController}) oraz po zmianie własnych danych konta (\texttt{PUT /api/auth/me} w \texttt{UserController}), gdzie odświeżenie tokenu jest konieczne po zmianie loginu, aby nowe pole \texttt{sub} odpowiadało rekordowi w bazie.
+  \item \textbf{Zapis i dołączanie po stronie frontendu:} komponenty \texttt{AuthPage.jsx} oraz \texttt{AccountPage.jsx} zapisują otrzymany token w \texttt{localStorage}, a interceptor żądań w \texttt{api/axios.js} automatycznie dołącza nagłówek \texttt{Authorization: Bearer <token>} do każdego zapytania pod \texttt{/api/*}.
+  \item \textbf{Weryfikacja w filtrze:} filtr \texttt{Jwt\-Authentication\-Filter} (\texttt{OncePerRequestFilter}, wpięty przed \texttt{Username\-Password\-Authentication\-Filter}) sprawdza podpis i datę wygaśnięcia, pobiera aktualny obiekt \texttt{UserDetails} z bazy (\texttt{userService.\-loadUserByUsername}) i ustawia \texttt{SecurityContextHolder}. W razie braku nagłówka \texttt{Bearer} (np. sesja po OAuth~2.0 bez 2FA) filtr odświeża uprawnienia z bazy dla bieżącej sesji HTTP.
+  \item \textbf{Obsługa błędnego lub wygasłego tokenu:} wyjątek walidacji bądź brak użytkownika w bazie wywołuje \texttt{clearSessionAndContext(request)} (czyszczenie kontekstu i unieważnienie sesji). \texttt{HttpStatusEntryPoint} zwraca HTTP \texttt{401 Unauthorized}, a \texttt{PrivateRoute.jsx} usuwa token z \texttt{localStorage} i przekierowuje na \texttt{/login}.
+  \item \textbf{Wylogowanie i przełączenie konta:} \texttt{FilesPage.jsx} wywołuje \texttt{POST /api/auth/logout} (unieważnienie sesji) i usuwa \texttt{token} z \texttt{localStorage}. Dodatkowo \texttt{AuthPage.jsx} czyści poprzedni token przed każdym nowym logowaniem (także przed przejściem do GitHub/Google), aby stary JWT innego konta nie nadpisał nowej sesji OAuth.
+\end{enumerate}
 
 \begin{lstlisting}[style=javaStyle,caption={Synchronizacja JWT, sesji i aktualnych ról z bazy w JwtAuthenticationFilter.java.}]
 String header = request.getHeader("Authorization");
@@ -338,21 +473,201 @@ if (header != null && header.startsWith("Bearer ")) {
 }
 \end{lstlisting}
 
-\subsection{OAuth 2.0 (GitHub) i OpenID Connect (Google)}
-Logowanie zewnętrzne działa w trybie \textit{Authorization Code Flow}:
+\subsubsection{Mechanizmy bezpieczeństwa i ograniczenia}
+\begin{table}[H]
+  \centering
+  \small
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabularx}{\textwidth}{|L{4.8cm}|Y|}
+    \hline
+    \textbf{Zagrożenie} & \textbf{Mechanizm ochrony} \\
+    \hline
+    Fałszowanie lub modyfikacja tokenu & Weryfikacja podpisu kryptograficznego \texttt{HMAC-SHA512} sekretem po stronie serwera. \\
+    \hline
+    Użycie wygasłego tokenu & Parser JJWT automatycznie odrzuca tokeny po przekroczeniu pola \texttt{exp} (24~h). \\
+    \hline
+    Nieaktualne uprawnienia po zmianie roli & Brak ról w payloadzie; \texttt{Jwt\-Authentication\-Filter} odczytuje aktualne role z bazy przy każdym żądaniu. \\
+    \hline
+    Utrata dostępu po zmianie własnego loginu & \texttt{PUT /api/auth/me} równocześnie odświeża kontekst sesji i zwraca nowy token z aktualnym \texttt{sub}. \\
+    \hline
+    Konflikt starego JWT z nową sesją OAuth & \texttt{AuthPage.jsx} usuwa poprzedni token z \texttt{localStorage} przed nowym logowaniem oraz przed kliknięciem GitHub/Google. \\
+    \hline
+    Brak konfiguracji sekretu w kontenerze & Skrypt startowy w \texttt{docker-compose.yml} blokuje uruchomienie backendu bez zmiennej \texttt{APP\_JWT\_SECRET}. \\
+    \hline
+    Przekierowanie HTML zamiast błędu API & \texttt{HttpStatusEntryPoint(401)} w \texttt{SecurityConfig} wymusza odpowiedź HTTP \texttt{401 Unauthorized}. \\
+    \hline
+  \end{tabularx}
+  \caption{Zestawienie zagrożeń i mechanizmów ochrony w module JWT.}
+\end{table}
+
+\textbf{Znane ograniczenia modułu JWT:}
 \begin{itemize}
-  \item Konta lokalne są wiązane ze stabilnymi identyfikatorami dostawców (\texttt{githubId} typu \texttt{Long} oraz \texttt{googleId} z claimu \texttt{sub}), zamiast z nazwą użytkownika lub adresem e-mail, które mogą ulec zmianie.
-  \item Ponieważ ciasteczko sesji ma flagę \texttt{SameSite=Strict}, nie jest ono wysyłane przy powrocie (\textit{callback}) z domeny zewnętrznego dostawcy. Aby nie osłabiać polityki sesyjnej, w klasie \texttt{StateBound\-Authorization\-Request\-Repository} zaimplementowano mechanizm wiązania parametru \texttt{state} z losowym 256-bitowym \textit{nonce} przechowywanym w osobnym ciasteczku \texttt{OAUTH2\_BINDING} (\texttt{HttpOnly}, \texttt{SameSite=Lax}, ścieżka ograniczona do \texttt{/login/oauth2/code}, TTL 5~min, jednorazowe użycie, porównanie stałoczasowe \texttt{MessageDigest.isEqual}). Chroni to przed atakami \textit{login-CSRF}.
-  \item W \texttt{SecurityConfig.\-oauth2Login().\-successHandler(...)} weryfikowane jest, czy powiązane konto ma aktywne 2FA. Jeśli tak, kontekst bezpieczeństwa jest czyszczony, w sesji ustawiany jest atrybut \texttt{TOTP\_PENDING}, a przeglądarka kierowana jest na \texttt{/login?totp=1} w celu podania kodu jednorazowego.
+  \item Brak serwerowej listy unieważnień (\textit{blacklist}) oraz mechanizmu \textit{refresh tokenów}: usunięcie tokenu z \texttt{localStorage} kończy sesję w przeglądarce, lecz skopiowany wcześniej token pozostaje kryptograficznie ważny do upływu 24~h (chyba że zmieni się nazwa konta, co unieważni \texttt{sub}).
+  \item Przechowywanie tokenu w \texttt{localStorage} upraszcza komunikację SPA, jednak w razie wystąpienia podatności XSS token byłby dostępny dla skryptów (w przeciwieństwie do ciasteczek \texttt{HttpOnly}).
+  \item Wartość domyślna \texttt{app.jwt.secret} w \texttt{application.properties} przeznaczona jest wyłącznie do lokalnego uruchomienia poza Dockerem; w środowisku produkcyjnym wymagany jest silny, losowy klucz w zmiennej środowiskowej.
 \end{itemize}
 
+\subsection{OAuth 2.0 (GitHub) i OpenID Connect (Google)}
+Moduł pozwala zalogować się kontem GitHub lub Google bez zakładania lokalnego hasła w aplikacji. Uwierzytelnienie odbywa się bezpośrednio u zewnętrznego dostawcy tożsamości, a backend otrzymuje jedynie kryptograficznie lub serwerowo potwierdzoną informację o tożsamości użytkownika. Większość obsługi protokołów (przekierowania, wymianę kodu na tokeny oraz weryfikację \texttt{id\_token}) realizuje Spring Security poprzez zależność \texttt{spring-boot-starter-oauth2-client}, natomiast klasy z pakietu \texttt{oauth} (zestawione w tabeli pakietów w rozdziale~2) łączą profil dostawcy z lokalną bazą użytkowników.
+
+\subsubsection{Protokół OAuth 2.0 i przepływ Authorization Code}
+OAuth~2.0 to protokół delegowanej autoryzacji dostępu. Podczas logowania użytkownik wyraża zgodę na przekazanie aplikacji danych w zdefiniowanym zakresie (\texttt{scope}), a dostawca wydaje \texttt{access\_token} uprawniający do odpytania swojego API. W systemie zastosowano wariant \textbf{Authorization Code Flow}, zalecany dla aplikacji z częścią serwerową: sekret klienta (\texttt{client\_secret}) przechowywany jest wyłącznie na backendzie, a wymiana jednorazowego kodu na tokeny odbywa się bezpośrednio między serwerami i nie trafia do przeglądarki.
+
+\begin{table}[H]
+  \centering
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabularx}{\textwidth}{|L{4.5cm}|Y|}
+    \hline
+    \textbf{Rola w OAuth 2.0} & \textbf{Element systemu} \\
+    \hline
+    Właściciel zasobu & Użytkownik końcowy \\
+    \hline
+    Klient & Backend Spring Boot \\
+    \hline
+    Serwer autoryzacji & GitHub / Google \\
+    \hline
+    Serwer zasobów & API GitHuba / API Google \\
+    \hline
+  \end{tabularx}
+  \caption{Role protokołu OAuth 2.0 w aplikacji ZTiD File Share.}
+\end{table}
+
+\subsubsection{OpenID Connect (Google) i mapowanie kont lokalnych}
+Sam protokół OAuth~2.0 określa uprawnienia dostępu do API, lecz nie standaryzuje sposobu przekazywania tożsamości zalogowanej osoby. Dla logowania przez Google wykorzystano więc nakładkę \textbf{OpenID Connect (OIDC)}, włączaną przez zakres \texttt{openid} (\texttt{scope=openid,profile,email}). Oprócz \texttt{access\_token} dostawca zwraca wówczas podpisany token JWT \texttt{id\_token}, który backend weryfikuje lokalnie (podpis kryptograficzny oraz pola kontrolne).
+
+\begin{table}[H]
+  \centering
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabularx}{\textwidth}{|L{3.0cm}|Y|}
+    \hline
+    \textbf{Pole \texttt{id\_token}} & \textbf{Znaczenie} \\
+    \hline
+    \texttt{iss} & Wystawca tokenu (\texttt{https://accounts.google.com}) \\
+    \hline
+    \texttt{sub} & Stały identyfikator konta Google \\
+    \hline
+    \texttt{aud} & Aplikacja, dla której wydano token (nasz \texttt{client\_id}) \\
+    \hline
+    \texttt{exp} & Czas ważności tokenu \\
+    \hline
+    \texttt{nonce} & Losowa wartość z żądania chroniąca przed powtórzeniem tokenu \\
+    \hline
+    \texttt{email} & Adres e-mail użytkownika (zakres \texttt{email}) \\
+    \hline
+  \end{tabularx}
+  \caption{Najważniejsze pola tokenu \texttt{id\_token} w OpenID Connect (Google).}
+\end{table}
+
+GitHub nie obsługuje OIDC przy logowaniu użytkowników końcowych, dlatego \texttt{Github\-OAuth2\-User\-Service} pobiera dane konta osobnym zapytaniem do punktu końcowego \texttt{/user} API GitHuba.
+
+W obu przypadkach konta lokalne w tabeli \texttt{users} wiązane są po stałym, niezmiennym identyfikatorze dostawcy (\texttt{github\_id} typu \texttt{Long} oraz \texttt{google\_id} z claimu \texttt{sub}), zamiast po nazwie użytkownika czy adresie e-mail. Przy pierwszym logowaniu \texttt{UserService} tworzy konto o nazwie pochodzącej z loginu GitHuba lub lokalnej części adresu e-mail (z przyrostkami \texttt{\_gh2}, \texttt{\_g2} przy kolizji nazw) i nadaje mu losowe hasło \texttt{UUID} zapisane jako skrót BCrypt, co uniemożliwia logowanie formularzem hasła. Zarówno \texttt{Github\-OAuth2\-User\-Service}, jak i \texttt{Google\-Oidc\-User\-Service} (poprzez \texttt{LocalOidcUser}) zwracają lokalny login jako \texttt{Principal.getName()}, dzięki czemu moduły plików i RBAC działają identycznie jak przy logowaniu lokalnym.
+
+\subsubsection{Przebieg logowania i mechanizmy bezpieczeństwa}
+Szczegółowy przepływ przedstawiono również na Schemacie~3 w rozdziale~4:
+\begin{enumerate}
+  \item Użytkownik klika „Kontynuuj z GitHub” lub „Kontynuuj z Google”; przeglądarka otwiera \texttt{/oauth2/authorization/\{github|google\}}.
+  \item Backend losuje parametr \texttt{state} (dla Google również \texttt{nonce}), zapisuje oczekujące żądanie i przekierowuje przeglądarkę do dostawcy.
+  \item Użytkownik loguje się u dostawcy i akceptuje żądany zakres danych (\texttt{scope}).
+  \item Dostawca przekierowuje przeglądarkę z powrotem do aplikacji, dołączając jednorazowy kod autoryzacyjny \texttt{code} oraz ten sam parametr \texttt{state}.
+  \item Przeglądarka wywołuje callback \texttt{/login/oauth2/code/\{github|google\}}, gdzie backend weryfikuje zgodność \texttt{state} z zapamiętanym żądaniem.
+  \item Backend wysyła do dostawcy kod \texttt{code} razem z \texttt{client\_secret} w bezpośredniej komunikacji serwer--serwer.
+  \item Dostawca zwraca \texttt{access\_token} (Google dodatkowo \texttt{id\_token}). Spring weryfikuje \texttt{id\_token} lub pobiera profil z \texttt{/user} GitHuba, po czym wyszukuje bądź tworzy lokalne konto po \texttt{github\_id} lub \texttt{google\_id}.
+  \item W \texttt{SecurityConfig.\-oauth2Login().\-successHandler(...)} sprawdzana jest flaga \texttt{totpEnabled}. Jeśli 2FA jest aktywne, kontekst bezpieczeństwa jest czyszczony, w sesji ustawiany jest atrybut \texttt{TOTP\_PENDING}, a przeglądarka kierowana jest na \texttt{/login?totp=1}. W przeciwnym razie tworzona jest sesja (\texttt{JSESSIONID}) i następuje przekierowanie na \texttt{/files}.
+\end{enumerate}
+
+Logowanie zewnętrzne zabezpieczono przed następującymi zagrożeniami:
+\begin{enumerate}
+  \item \textbf{Podsunięcie cudzego kodu (\textit{login-CSRF}) przy zachowaniu \texttt{SameSite=Strict}:} ponieważ ciasteczko sesyjne ma flagę \texttt{SameSite=Strict}, przeglądarka nie wysyła go po powrocie z domeny GitHuba lub Google. Aby nie osłabiać polityki sesji, klasa \texttt{StateBound\-Authorization\-Request\-Repository} przechowuje rozpoczęte żądania po stronie serwera (TTL 5~min, jednorazowe użycie) i wiąże parametr \texttt{state} z losowym 256-bitowym \textit{nonce} w osobnym ciasteczku \texttt{OAUTH2\_BINDING} (\texttt{HttpOnly}, \texttt{SameSite=Lax}, ścieżka ograniczona do \texttt{/login/oauth2/code}), porównywanym stałoczasowo przez \texttt{MessageDigest.isEqual}.
+  \item \textbf{Przechwycenie kodu przez obcą stronę:} dostawca odsyła \texttt{code} wyłącznie na zarejestrowany adres zwrotny aplikacji.
+  \item \textbf{Wyciek tokenu lub sekretu w przeglądarce:} wymiana \texttt{code} na token z użyciem \texttt{client\_secret} zachodzi wyłącznie między serwerami.
+  \item \textbf{Podrobiony \texttt{id\_token}:} Spring Security weryfikuje podpis kryptograficzny tokenu oraz pola \texttt{iss}, \texttt{aud}, \texttt{exp} i \texttt{nonce}.
+  \item \textbf{Przejęcie konta przez zmianę loginu lub e-maila:} powiązanie z lokalnym użytkownikiem opiera się wyłącznie na niezmiennych identyfikatorach \texttt{github\_id} i \texttt{google\_id}.
+  \item \textbf{Wyciek sekretów w repozytorium:} identyfikatory i tajne klucze klientów umieszczono w pliku \texttt{.env}, wykluczonym w \texttt{.gitignore}.
+\end{enumerate}
+
 \subsection{RBAC, walidacja danych i ochrona plików}
-Kontrola dostępu i bezpieczeństwo zasobów realizowane są wielowarstwowo:
+Moduł RBAC (\textit{Role-Based Access Control}) kontroluje dostęp do zasobów i operacji administracyjnych na podstawie roli użytkownika (\texttt{ROLE\_USER} albo \texttt{ROLE\_ADMIN}) oraz własności plików. Domyślną rolą przy rejestracji i logowaniu zewnętrznym jest \texttt{ROLE\_USER}, natomiast początkowe konto administratora (\texttt{admin}/\texttt{admin}, \texttt{ROLE\_ADMIN}) tworzone jest przy starcie aplikacji przez \texttt{DataInitializer}.
+
+\subsubsection{Model ról RBAC i warstwy egzekwowania}
+Kontrola dostępu realizowana jest w trzech niezależnych warstwach (\textit{defense-in-depth}):
+\begin{enumerate}
+  \item \textbf{Warstwa filtrów HTTP (\texttt{SecurityConfig}):} deklaratywne reguły \texttt{.hasRole(\textquotedbl{}ADMIN\textquotedbl{})} dla ścieżek \texttt{/api/admin/**}, \texttt{/api/auth/admin/**}, \texttt{/api/auth/users/**}, \texttt{/api/files/admin/**} oraz \texttt{/api/files/all}, a także \texttt{.anyRequest().authenticated()} dla pozostałych chronionych zasobów.
+  \item \textbf{Warstwa metod kontrolerów (\texttt{@EnableMethodSecurity}):} adnotacje \texttt{@PreAuthorize(\textquotedbl{}hasRole(\textquotesingle{}ADMIN\textquotesingle{})\textquotedbl{})} na metodach administracyjnych w \texttt{UserController} oraz \texttt{FileController}.
+  \item \textbf{Warstwa logiki biznesowej (\texttt{FileService}, \texttt{UserService}):} weryfikacja własności pliku (\texttt{owner}), dokładnej obecności na liście \texttt{shared\_with} oraz reguł integralności konta (\texttt{guardSelfDemotion}).
+\end{enumerate}
+
+\begin{table}[H]
+  \centering
+  \small
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabularx}{\textwidth}{|L{4.8cm}|L{1.4cm}|L{3.9cm}|Y|}
+    \hline
+    \textbf{Operacja} & \textbf{Gość} & \textbf{\texttt{ROLE\_USER}} & \textbf{\texttt{ROLE\_ADMIN}} \\
+    \hline
+    Rejestracja, logowanie, OAuth, \texttt{/totp/verify} & Tak & Tak & Tak \\
+    \hline
+    Edycja własnego profilu i 2FA (\texttt{/auth/me}, \texttt{/totp/*}) & Nie & Tak & Tak \\
+    \hline
+    Wgrywanie plików (\texttt{POST /files/upload}) & Nie & Tak & Tak \\
+    \hline
+    Lista plików (\texttt{GET /files}) & Nie & Własne i udostępnione & Wszystkie pliki w systemie \\
+    \hline
+    Pobieranie pliku (\texttt{GET /files/\{id\}/download}) & Nie & Własne i udostępnione & Dowolny plik \\
+    \hline
+    Udostępnianie pliku (\texttt{POST /files/\{id\}/share}) & Nie & Tylko właściciel & Tylko właściciel (nie cudze) \\
+    \hline
+    Zmiana nazwy i usunięcie (\texttt{rename}, \texttt{DELETE}) & Nie & Tylko właściciel & Właściciel lub dowolny plik \\
+    \hline
+    Zarządzanie kontami, rolami i wyłączanie 2FA & Nie & Nie (\texttt{403}) & Tak (bez samodegradacji) \\
+    \hline
+    Podgląd plików wszystkich / wybranego użytkownika & Nie & Nie (\texttt{403}) & Tak \\
+    \hline
+  \end{tabularx}
+  \caption{Macierz uprawnień w modelu RBAC aplikacji ZTiD File Share.}
+\end{table}
+
+\subsubsection{Integralność kont i panel administracyjny}
+Zasady zarządzania kontami w \texttt{UserService}, \texttt{UserController} oraz \texttt{GlobalExceptionHandler} zapewniają spójność uprawnień i danych w całej aplikacji:
 \begin{itemize}
-  \item \textbf{Podwójna weryfikacja RBAC:} ścieżki administracyjne są blokowane zarówno deklaratywnie w \texttt{SecurityConfig} (\texttt{.hasRole(\textquotedbl{}ADMIN\textquotedbl{})}), jak i na poziomie metod kontrolerów przez adnotację \texttt{@PreAuthorize(\textquotedbl{}hasRole(\textquotesingle{}ADMIN\textquotesingle{})\textquotedbl{})}.
-  \item \textbf{Ochrona integralności kont:} administrator nie może odebrać sobie własnej roli \texttt{ROLE\_ADMIN} (\texttt{guardSelfDemotion}), nie może zmienić własnego loginu z panelu bazy (wymagane użycie widoku własnego konta z odświeżeniem JWT), a zmiana nazwy dowolnego użytkownika automatycznie aktualizuje wpisy w kolumnie \texttt{shared\_with}.
-  \item \textbf{Ścisła walidacja danych wejściowych:} loginy są przycinane i walidowane wyrażeniem regularnym \texttt{\textasciicircum{}[a-zA-Z0-9.\_-]+\$} (3--50 znaków), co eliminuje przecinki (separator listy udostępnień), spacje oraz znaki \texttt{\%} i \texttt{\_} psujące zapytania \texttt{LIKE}. Hasła złożone z samych spacji są odrzucane (8--100 znaków).
-  \item \textbf{Ochrona przed \textit{path traversal} i wildcardami SQL:} zapisywane pliki otrzymują prefiks losowego \texttt{UUID}, metoda \texttt{FileService.sanitizeName} usuwa prefiksy ścieżek oraz znaki specjalne (\texttt{[/\textbackslash{}:*?\textquotedbl{}<>|\textbackslash{}r\textbackslash{}n\textbackslash{}x00]}), a ścieżka docelowa musi zaczynać się od kanonicznego katalogu \texttt{uploadDir}. Przy pobieraniu nazwa kodowana jest w UTF-8 w nagłówku \texttt{Content-Disposition}. Lista dostępnych plików (\texttt{listAccessible}) jest dodatkowo filtrowana przez \texttt{isSharedWith}, co neutralizuje dopasowania wieloznaczne znaku \texttt{\_} w zapytaniu SQL \texttt{LIKE}.
+  \item \textbf{Natychmiastowa propagacja zmian ról:} dzięki odświeżaniu uprawnień z bazy w \texttt{Jwt\-Authentication\-Filter} zmiana roli (\texttt{PATCH /api/auth/users/\{id\}/role} lub \texttt{PUT /api/auth/admin/users/\{id\}}) obowiązuje od kolejnego żądania, bez konieczności przelogowania użytkownika.
+  \item \textbf{Ochrona przed samodegradacją (\texttt{guardSelfDemotion}):} administrator nie może odebrać sobie własnej roli \texttt{ROLE\_ADMIN}, co chroni przed utratą dostępu administracyjnego do systemu.
+  \item \textbf{Spójność przy zmianie loginu:} administrator nie może zmienić własnego loginu z poziomu panelu bazy (wymagane użycie widoku własnego konta z odświeżeniem JWT). Metoda \texttt{UserService.\-changeUsername} automatycznie aktualizuje wszystkie wpisy w kolumnie \texttt{shared\_with} oraz czyści stan blokad TOTP dla poprzedniego loginu (\texttt{clearUserState}).
+  \item \textbf{Ograniczenie wyszukiwarki użytkowników:} endpoint \texttt{GET /api/auth/admin/search} zwraca rekordy wyłącznie wtedy, gdy zapytanie pasuje do maksymalnie 10 kont (dla większej liczby zwraca \texttt{tooMany: true} bez przesyłania listy użytkowników).
+  \item \textbf{Spójne mapowanie wyjątków (\texttt{GlobalExceptionHandler}):} wyjątki \texttt{AccessDeniedException} i \texttt{SecurityException} mapowane są na \texttt{403 Forbidden}, \texttt{UsernameNotFoundException} (np. po zmianie loginu przez admina w trakcie cudzej sesji) na \texttt{401 Unauthorized}, błędy walidacji na \texttt{400}, konflikty na \texttt{409}, a przekroczenie limitu 50~MB na \texttt{413 Payload Too Large}.
+\end{itemize}
+
+\subsubsection{Walidacja danych, ochrona plików i ograniczenia}
+\begin{table}[H]
+  \centering
+  \small
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabularx}{\textwidth}{|L{4.8cm}|Y|}
+    \hline
+    \textbf{Zagrożenie} & \textbf{Mechanizm ochrony} \\
+    \hline
+    Eskalacja uprawnień na endpointach admina & Podwójna weryfikacja w \texttt{SecurityConfig} (\texttt{.hasRole(\textquotedbl{}ADMIN\textquotedbl{})}) oraz \texttt{@PreAuthorize(\textquotedbl{}hasRole(\textquotesingle{}ADMIN\textquotesingle{})\textquotedbl{})}. \\
+    \hline
+    Nieuprawniony dostęp do cudzych plików (IDOR) & Kontrola właściciela, listy \texttt{shared\_with} lub roli \texttt{ROLE\_ADMIN} w \texttt{FileService} (\texttt{403 Forbidden}). \\
+    \hline
+    Wstrzyknięcie separatorów w nazwie użytkownika & Przycinanie (\texttt{trim}) i regex \texttt{\textasciicircum{}[a-zA-Z0-9.\_-]+\$} (3--50 znaków) eliminują przecinki (separator \texttt{shared\_with}), spacje oraz znak \texttt{\%}; odrzucane są także hasła z samych spacji (8--100 znaków). \\
+    \hline
+    Dopasowania wieloznaczne SQL \texttt{LIKE} (\texttt{\_}) & Znak \texttt{\_} jest dozwolony w loginach, dlatego \texttt{FileService.listAccessible} dodatkowo filtruje wyniki metodą \texttt{isSharedWith} (dokładne porównanie tokenów rozdzielonych przecinkiem). \\
+    \hline
+    Atak \textit{path traversal} i kolizje nazw & Losowy prefiks \texttt{UUID} w \texttt{storagePath}, sanityzacja w \texttt{FileService.sanitizeName} (usunięcie ścieżek i znaków \texttt{[/\textbackslash{}:*?\textquotedbl{}<>|\textbackslash{}r\textbackslash{}n\textbackslash{}x00]}, limit 255 znaków, odrzucenie \texttt{.} i \texttt{..}), blokada ukośników w \texttt{renameFile} oraz sprawdzenie kanonicznej ścieżki (\texttt{dest.startsWith(uploadDir)}). \\
+    \hline
+    Uszkodzenie nagłówka pobierania znakami UTF-8 & Kodowanie nazwy pliku w nagłówku \texttt{Content-Disposition} w UTF-8 (\texttt{ContentDisposition.attachment().filename(..., UTF\_8)}). \\
+    \hline
+    Przeciążenie serwera dużym plikiem & Limit 50~MB w \texttt{application.properties} i obsługa \texttt{MaxUploadSizeExceededException} (\texttt{413 Payload Too Large}). \\
+    \hline
+  \end{tabularx}
+  \caption{Zestawienie zagrożeń i mechanizmów ochrony w module RBAC oraz obsługi plików.}
+\end{table}
+
+\textbf{Znane ograniczenia modułu RBAC i obsługi plików:}
+\begin{itemize}
+  \item Lista udostępnień \texttt{shared\_with} przechowywana jest jako tekst rozdzielany przecinkami (limit 2000 znaków) zamiast osobnej tabeli relacji wiele-do-wielu, co wymaga aktualizacji wpisów przy zmianie loginu.
+  \item Domyślne konto startowe \texttt{admin}/\texttt{admin} tworzone przez \texttt{DataInitializer} wymaga ręcznej zmiany hasła po pierwszym uruchomieniu aplikacji.
+  \item Interfejs oraz API umożliwiają dodawanie odbiorców udostępnienia, zmianę nazwy oraz usunięcie pliku, lecz nie udostępniają jeszcze funkcji cofnięcia udostępnienia pojedynczemu odbiorcy.
 \end{itemize}
 
 % ============================================================================
@@ -550,7 +865,7 @@ Dane aplikacji utrwalane są w plikowej bazie H2 (\texttt{jdbc:h2:file:/app/data
   \hline
   \texttt{GET} & \texttt{/api/auth/admin/search} & \texttt{ROLE\_ADMIN} & Wyszukuje do 10 pasujących użytkowników (\texttt{tooMany: true} powyżej 10). \\
   \hline
-  \texttt{PUT} & \texttt{/api/auth/admin/users/\{id\}} & \texttt{ROLE\_ADMIN} & Edycja loginu, reset hasła, zmiana roli oraz wymuszenie wyłączenia 2FA. \\
+  \texttt{PUT} & \texttt{/api/auth/admin/users/\{id\}} & \texttt{ROLE\_ADMIN} & Edycja loginu, zmiana roli oraz wymuszenie wyłączenia 2FA. \\
   \hline
   \texttt{GET} & \texttt{/api/files/all} & \texttt{ROLE\_ADMIN} & Zwraca wszystkie pliki w systemie. \\
   \hline
